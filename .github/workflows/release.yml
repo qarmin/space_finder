@@ -1,0 +1,66 @@
+name: Release
+
+# Releases a version once: when the version in Cargo.toml has no release yet (bump it, push to master),
+# or by hand from the Actions tab. Builds the two binaries with `just binaries` and uses that version's
+# CHANGELOG.md section as the notes.
+on:
+  push:
+    branches: [master]
+    paths-ignore: ["**.md", "LICENSE*", ".github/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if gh release view "$version" > /dev/null 2>&1; then
+            echo "$version is already released, nothing to do."
+          else
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-python@v7 # for cargo-zigbuild, which brings its own zig
+        if: steps.version.outputs.version
+        with:
+          python-version: "3.13"
+
+      - name: Install the tools
+        if: steps.version.outputs.version
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends just gcc-mingw-w64-x86-64 libfontconfig1-dev
+          pip install cargo-zigbuild
+          rustup target add x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.version.outputs.version
+
+      - name: Build
+        if: steps.version.outputs.version
+        run: just binaries
+
+      - name: Publish
+        if: steps.version.outputs.version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          awk -v head="## [$VERSION]" 'index($0, head) == 1 { found = 1; next } /^## \[/ { found = 0 } found' CHANGELOG.md > notes.md
+          # Without a CHANGELOG.md section, GitHub writes the notes from the commits.
+          if grep -q '[^[:space:]]' notes.md; then set -- --notes-file notes.md; else set -- --generate-notes; fi
+          gh release create "$VERSION" binaries/linux_space_finder binaries/windows_space_finder.exe \
+            --target "$GITHUB_SHA" --title "$VERSION" "$@"
